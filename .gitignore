@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Swift / macOS / C11 native builds
+native/clickround-mac/.build/
+native/clickround-mac/.swiftpm/
+native/clickround-ccl/build/
+*.dylib
+*.xcuserstate
+*.xcodeproj/
+.DS_Store
+
+# Model weights & local captures
+checkpoints/
+models/
+data/
+*.safetensors
+*.gguf
+*.onnx
+*.pcm
+*.wav
+*.tmp
+.env
