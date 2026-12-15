@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          uv venv --clear .venv --python 3.12
+          uv pip install --python .venv/bin/python numpy scipy pillow pydantic httpx pytest ruff
+          uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install --python .venv/bin/python --no-deps -e .
+      - name: Lint
+        run: .venv/bin/ruff check src tests scripts
+      - name: Build native C11 sparse CCL kernel
+        run: |
+          mkdir -p native/clickround-ccl/build
+          cc -O3 -shared -fPIC -std=c11 -Wall -Wextra -Werror native/clickround-ccl/fast_ccl.c -o native/clickround-ccl/build/libclickround_ccl.so -lm
+      - name: Run Python test suite
+        run: .venv/bin/pytest -v
+
+  macos-build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: |
+          uv venv --clear .venv --python 3.12
+          uv pip install --python .venv/bin/python numpy scipy pillow pydantic httpx pytest ruff
+          uv pip install --python .venv/bin/python torch
+          uv pip install --python .venv/bin/python --no-deps -e .
+      - name: Build native C11 sparse CCL kernel
+        run: |
+          mkdir -p native/clickround-ccl/build
+          cc -O3 -shared -fPIC -std=c11 -Wall -Wextra -Werror native/clickround-ccl/fast_ccl.c -o native/clickround-ccl/build/libclickround_ccl.dylib -lm
+      - name: Run Python tests on Apple Silicon
+        run: .venv/bin/pytest -v
+      - name: Build and test native Swift macOS daemon
+        if: hashFiles('native/clickround-mac/Package.swift') != ''
+        working-directory: native/clickround-mac
+        run: |
+          swift build -c release
+          swift test
