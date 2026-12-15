@@ -6,6 +6,7 @@ import asyncio
 import os
 import struct
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -306,189 +307,191 @@ def test_wire_stream_decoder_arbitrary_chunk_splits() -> None:
         assert np.allclose(pcm_out, pcm_in, atol=1e-7)
 
 
-def test_asyncio_uds_wire_roundtrip_and_native_bridge_mock(tmp_path: Path) -> None:
+def test_asyncio_uds_wire_roundtrip_and_native_bridge_mock() -> None:
     async def _run() -> None:
-        sock_path = tmp_path / "echo.sock"
+        with tempfile.TemporaryDirectory(prefix="cr-", dir="/tmp") as tmp_sock_dir:
+            sock_dir = Path(tmp_sock_dir)
+            sock_path = sock_dir / "echo.sock"
 
-        async def handle_echo(
-            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
-            try:
-                msg_type, payload = await read_wire_frame(reader)
-                assert msg_type == MSG_JSON_COMMAND
-                cmd = decode_json_payload(payload)
-                await write_wire_frame(
-                    writer,
-                    MSG_JSON_RESPONSE,
-                    encode_json_response(cmd["id"], result={"echo": cmd["op"]})[5:],
-                )
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        server = await asyncio.start_unix_server(handle_echo, path=str(sock_path))
-        async with server:
-            reader, writer = await asyncio.open_unix_connection(str(sock_path))
-            writer.write(encode_json_command("id1", "ping"))
-            await writer.drain()
-            msg_type, payload = await read_wire_frame(reader)
-            assert msg_type == MSG_JSON_RESPONSE
-            assert decode_json_payload(payload)["result"] == {"echo": "ping"}
-            writer.close()
-            await writer.wait_closed()
-
-        daemon_sock = tmp_path / "native.sock"
-        shm_name = f"/cr_nat_{os.getpid()}_{time.monotonic_ns() & 0xFFFF:x}"
-        w, h = 64, 40
-        ring = SharedFrameRing.create_posix(shm_name, slot_stride=w * h * 4)
-        seen_ops: list[tuple[str, dict[str, Any]]] = []
-
-        async def handle_daemon(
-            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-        ) -> None:
-            try:
-                while True:
-                    msg_type, payload = await read_wire_frame(reader)
-                    if msg_type != MSG_JSON_COMMAND:
-                        continue
-                    cmd = decode_json_payload(payload)
-                    op = cmd["op"]
-                    params = cmd["params"]
-                    seen_ops.append((op, params))
-                    result: dict[str, Any] = {}
-                    if op == "doctor":
-                        result = {"ok": True, "accessibility_trusted": True}
-                    elif op == "start_stream":
-                        img = np.full((h, w, 4), 255, dtype=np.uint8)
-                        img[:, :, :3] = [10, 20, 30]
-                        ring.write_slot(
-                            img,
-                            pixel_format=PIXEL_FORMAT_BGRA8888,
-                            logical_size=(1920, 1080),
-                            display_origin=(-1920, 0),
-                            frame_hash=555,
-                        )
-                        writer.write(encode_json_event("frame_ready", {"seq": 1}))
-                    elif op == "ax_hit_test":
-                        result = {
-                            "element": {
-                                "role": "AXButton",
-                                "title": "Submit",
-                                "label": "Submit",
-                                "bbox": [0.4, 0.2, 0.6, 0.3],
-                            }
-                        }
-                    elif op == "ax_snapshot":
-                        result = {
-                            "app_name": "Finder",
-                            "pid": 100,
-                            "window_title": "Desktop",
-                            "elements": [
-                                {
-                                    "role": "AXButton",
-                                    "title": "OK",
-                                    "bbox": [0.1, 0.1, 0.2, 0.2],
-                                }
-                            ],
-                        }
-                    elif op == "start_audio":
-                        writer.write(
-                            encode_audio_pcm(
-                                12345,
-                                16000,
-                                np.array([0.1, -0.2, 0.3], dtype=np.float32),
-                            )
-                        )
-                    elif op == "clear_human_override":
-                        ring.flags = ring.flags & ~FLAG_HUMAN_OVERRIDE
-                    writer.write(encode_json_response(cmd["id"], ok=True, result=result))
-                    if op == "set_overlay":
-                        ring.flags = ring.flags | FLAG_HUMAN_OVERRIDE
-                        writer.write(
-                            encode_json_event(
-                                "human_interrupt",
-                                {
-                                    "reason": "double_esc",
-                                    "x": 0.2,
-                                    "y": 0.4,
-                                    "timestamp_ns": 999,
-                                },
-                            )
-                        )
-                    await writer.drain()
-            except (asyncio.IncompleteReadError, EOFError):
-                pass
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        daemon_srv = await asyncio.start_unix_server(handle_daemon, path=str(daemon_sock))
-        cfg = DaemonConfig(socket_path=str(daemon_sock), shm_name=shm_name)
-        bridge = MacOSNativeBridge(cfg, auto_spawn=False)
-
-        frames_seen: list[CapturedFrame] = []
-        audio_seen: list[tuple[int, int, np.ndarray]] = []
-        interrupts_seen: list[HumanInterruptEvent] = []
-        bridge.set_frame_callback(frames_seen.append)
-        bridge.set_audio_callback(lambda ts, sr, pcm: audio_seen.append((ts, sr, pcm)))
-        bridge.set_interrupt_callback(interrupts_seen.append)
-
-        try:
-            async with daemon_srv:
+            async def handle_echo(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
                 try:
-                    await bridge.connect()
-                    doc = await bridge.doctor()
-                    assert doc["ok"] is True
-
-                    await bridge.start_stream(fps=15, width=w, height=h)
-                    frame = await bridge.wait_for_frame(timeout_s=1.0)
-                    assert frame is not None
-                    assert frame.frame_hash == 555
-                    assert frame.logical_size == (1920, 1080)
-                    assert frame.display_origin == (-1920, 0)
-
-                    await bridge.click(0.5, 0.25)
-                    click_params = dict(seen_ops[-1][1])
-                    assert click_params["normalized"] is False
-                    assert click_params["x"] == pytest.approx(-1920.0 + 0.5 * 1920.0)
-                    assert click_params["y"] == pytest.approx(0.25 * 1080.0)
-
-                    await bridge.drag(0.1, 0.2, 0.9, 0.8)
-                    drag_params = dict(seen_ops[-1][1])
-                    assert drag_params["normalized"] is False
-                    assert drag_params["from_x"] == pytest.approx(-1920.0 + 0.1 * 1920.0)
-                    assert drag_params["to_y"] == pytest.approx(0.8 * 1080.0)
-
-                    hit = await bridge.ax_hit_test(0.5, 0.25)
-                    assert isinstance(hit, AXElement)
-                    assert hit.title == "Submit"
-                    assert hit.center == pytest.approx((0.5, 0.25))
-
-                    snap = await bridge.ax_snapshot()
-                    assert snap.app_name == "Finder"
-                    assert len(snap.elements) == 1
-
-                    await bridge.start_audio()
-                    await bridge.set_overlay(OverlaySpec(status="Acting", click_point=(0.5, 0.25)))
-                    await asyncio.sleep(0.05)
-
-                    assert await bridge.is_human_overridden() is True
-                    assert len(interrupts_seen) == 1 and interrupts_seen[0].reason == "double_esc"
-                    assert len(audio_seen) == 1 and np.allclose(
-                        audio_seen[0][2], [0.1, -0.2, 0.3], atol=1e-6
+                    msg_type, payload = await read_wire_frame(reader)
+                    assert msg_type == MSG_JSON_COMMAND
+                    cmd = decode_json_payload(payload)
+                    await write_wire_frame(
+                        writer,
+                        MSG_JSON_RESPONSE,
+                        encode_json_response(cmd["id"], result={"echo": cmd["op"]})[5:],
                     )
-                    assert len(frames_seen) >= 1
-
-                    await bridge.clear_human_override()
-                    assert await bridge.is_human_overridden() is False
-                    await bridge.stop_audio()
-                    await bridge.stop_stream()
                 finally:
-                    await bridge.close()
-        finally:
-            probe = SharedFrameRing.attach_posix(shm_name, read_only=True)
-            probe.close(unlink=False)
-            ring.close(unlink=True)
+                    writer.close()
+                    await writer.wait_closed()
+
+            server = await asyncio.start_unix_server(handle_echo, path=str(sock_path))
+            async with server:
+                reader, writer = await asyncio.open_unix_connection(str(sock_path))
+                writer.write(encode_json_command("id1", "ping"))
+                await writer.drain()
+                msg_type, payload = await read_wire_frame(reader)
+                assert msg_type == MSG_JSON_RESPONSE
+                assert decode_json_payload(payload)["result"] == {"echo": "ping"}
+                writer.close()
+                await writer.wait_closed()
+
+            daemon_sock = sock_dir / "native.sock"
+            shm_name = f"/cr_nat_{os.getpid()}_{time.monotonic_ns() & 0xFFFF:x}"
+            w, h = 64, 40
+            ring = SharedFrameRing.create_posix(shm_name, slot_stride=w * h * 4)
+            seen_ops: list[tuple[str, dict[str, Any]]] = []
+
+            async def handle_daemon(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                try:
+                    while True:
+                        msg_type, payload = await read_wire_frame(reader)
+                        if msg_type != MSG_JSON_COMMAND:
+                            continue
+                        cmd = decode_json_payload(payload)
+                        op = cmd["op"]
+                        params = cmd["params"]
+                        seen_ops.append((op, params))
+                        result: dict[str, Any] = {}
+                        if op == "doctor":
+                            result = {"ok": True, "accessibility_trusted": True}
+                        elif op == "start_stream":
+                            img = np.full((h, w, 4), 255, dtype=np.uint8)
+                            img[:, :, :3] = [10, 20, 30]
+                            ring.write_slot(
+                                img,
+                                pixel_format=PIXEL_FORMAT_BGRA8888,
+                                logical_size=(1920, 1080),
+                                display_origin=(-1920, 0),
+                                frame_hash=555,
+                            )
+                            writer.write(encode_json_event("frame_ready", {"seq": 1}))
+                        elif op == "ax_hit_test":
+                            result = {
+                                "element": {
+                                    "role": "AXButton",
+                                    "title": "Submit",
+                                    "label": "Submit",
+                                    "bbox": [0.4, 0.2, 0.6, 0.3],
+                                }
+                            }
+                        elif op == "ax_snapshot":
+                            result = {
+                                "app_name": "Finder",
+                                "pid": 100,
+                                "window_title": "Desktop",
+                                "elements": [
+                                    {
+                                        "role": "AXButton",
+                                        "title": "OK",
+                                        "bbox": [0.1, 0.1, 0.2, 0.2],
+                                    }
+                                ],
+                            }
+                        elif op == "start_audio":
+                            writer.write(
+                                encode_audio_pcm(
+                                    12345,
+                                    16000,
+                                    np.array([0.1, -0.2, 0.3], dtype=np.float32),
+                                )
+                            )
+                        elif op == "clear_human_override":
+                            ring.flags = ring.flags & ~FLAG_HUMAN_OVERRIDE
+                        writer.write(encode_json_response(cmd["id"], ok=True, result=result))
+                        if op == "set_overlay":
+                            ring.flags = ring.flags | FLAG_HUMAN_OVERRIDE
+                            writer.write(
+                                encode_json_event(
+                                    "human_interrupt",
+                                    {
+                                        "reason": "double_esc",
+                                        "x": 0.2,
+                                        "y": 0.4,
+                                        "timestamp_ns": 999,
+                                    },
+                                )
+                            )
+                        await writer.drain()
+                except (asyncio.IncompleteReadError, EOFError):
+                    pass
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            daemon_srv = await asyncio.start_unix_server(handle_daemon, path=str(daemon_sock))
+            cfg = DaemonConfig(socket_path=str(daemon_sock), shm_name=shm_name)
+            bridge = MacOSNativeBridge(cfg, auto_spawn=False)
+
+            frames_seen: list[CapturedFrame] = []
+            audio_seen: list[tuple[int, int, np.ndarray]] = []
+            interrupts_seen: list[HumanInterruptEvent] = []
+            bridge.set_frame_callback(frames_seen.append)
+            bridge.set_audio_callback(lambda ts, sr, pcm: audio_seen.append((ts, sr, pcm)))
+            bridge.set_interrupt_callback(interrupts_seen.append)
+
+            try:
+                async with daemon_srv:
+                    try:
+                        await bridge.connect()
+                        doc = await bridge.doctor()
+                        assert doc["ok"] is True
+
+                        await bridge.start_stream(fps=15, width=w, height=h)
+                        frame = await bridge.wait_for_frame(timeout_s=1.0)
+                        assert frame is not None
+                        assert frame.frame_hash == 555
+                        assert frame.logical_size == (1920, 1080)
+                        assert frame.display_origin == (-1920, 0)
+
+                        await bridge.click(0.5, 0.25)
+                        click_params = dict(seen_ops[-1][1])
+                        assert click_params["normalized"] is False
+                        assert click_params["x"] == pytest.approx(-1920.0 + 0.5 * 1920.0)
+                        assert click_params["y"] == pytest.approx(0.25 * 1080.0)
+
+                        await bridge.drag(0.1, 0.2, 0.9, 0.8)
+                        drag_params = dict(seen_ops[-1][1])
+                        assert drag_params["normalized"] is False
+                        assert drag_params["from_x"] == pytest.approx(-1920.0 + 0.1 * 1920.0)
+                        assert drag_params["to_y"] == pytest.approx(0.8 * 1080.0)
+
+                        hit = await bridge.ax_hit_test(0.5, 0.25)
+                        assert isinstance(hit, AXElement)
+                        assert hit.title == "Submit"
+                        assert hit.center == pytest.approx((0.5, 0.25))
+
+                        snap = await bridge.ax_snapshot()
+                        assert snap.app_name == "Finder"
+                        assert len(snap.elements) == 1
+
+                        await bridge.start_audio()
+                        await bridge.set_overlay(OverlaySpec(status="Acting", click_point=(0.5, 0.25)))
+                        await asyncio.sleep(0.05)
+
+                        assert await bridge.is_human_overridden() is True
+                        assert len(interrupts_seen) == 1 and interrupts_seen[0].reason == "double_esc"
+                        assert len(audio_seen) == 1 and np.allclose(
+                            audio_seen[0][2], [0.1, -0.2, 0.3], atol=1e-6
+                        )
+                        assert len(frames_seen) >= 1
+
+                        await bridge.clear_human_override()
+                        assert await bridge.is_human_overridden() is False
+                        await bridge.stop_audio()
+                        await bridge.stop_stream()
+                    finally:
+                        await bridge.close()
+            finally:
+                probe = SharedFrameRing.attach_posix(shm_name, read_only=True)
+                probe.close(unlink=False)
+                ring.close(unlink=True)
 
     asyncio.run(_run())
 
@@ -661,35 +664,36 @@ asyncio.run(main())
         )
         daemon_script.chmod(0o755)
 
-        sock_path = tmp_path / "spawned.sock"
-        shm_name = f"/cr_sp_{os.getpid()}_{time.monotonic_ns() & 0xFFFF:x}"
-        cfg = DaemonConfig(
-            socket_path=str(sock_path),
-            shm_name=shm_name,
-            capture_width=64,
-            capture_height=48,
-        )
-        bridge = MacOSNativeBridge(cfg, binary_path=daemon_script, auto_spawn=True)
-        callback_rpc_done = asyncio.Event()
+        with tempfile.TemporaryDirectory(prefix="cr-", dir="/tmp") as tmp_sock_dir:
+            sock_path = Path(tmp_sock_dir) / "s.sock"
+            shm_name = f"/cr_sp_{os.getpid()}_{time.monotonic_ns() & 0xFFFF:x}"
+            cfg = DaemonConfig(
+                socket_path=str(sock_path),
+                shm_name=shm_name,
+                capture_width=64,
+                capture_height=48,
+            )
+            bridge = MacOSNativeBridge(cfg, binary_path=daemon_script, auto_spawn=True)
+            callback_rpc_done = asyncio.Event()
 
-        async def _on_frame(frame: CapturedFrame) -> None:
-            # Verify an async callback can invoke another RPC without deadlocking _read_loop
-            await bridge.move(0.5, 0.5)
-            callback_rpc_done.set()
+            async def _on_frame(frame: CapturedFrame) -> None:
+                # Verify an async callback can invoke another RPC without deadlocking _read_loop
+                await bridge.move(0.5, 0.5)
+                callback_rpc_done.set()
 
-        bridge.set_frame_callback(_on_frame)
-        try:
-            await bridge.connect()
-            await bridge.start_stream(fps=15, width=64, height=48)
-            await asyncio.wait_for(callback_rpc_done.wait(), timeout=2.0)
+            bridge.set_frame_callback(_on_frame)
+            try:
+                await bridge.connect()
+                await bridge.start_stream(fps=15, width=64, height=48)
+                await asyncio.wait_for(callback_rpc_done.wait(), timeout=2.0)
 
-            empty_hit = await bridge.ax_hit_test(0.0, 0.0)
-            assert empty_hit is None
+                empty_hit = await bridge.ax_hit_test(0.0, 0.0)
+                assert empty_hit is None
 
-            direct_hit = await bridge.ax_hit_test(0.5, 0.5)
-            assert direct_hit is not None and direct_hit.title == "Go"
-        finally:
-            await bridge.close()
+                direct_hit = await bridge.ax_hit_test(0.5, 0.5)
+                assert direct_hit is not None and direct_hit.title == "Go"
+            finally:
+                await bridge.close()
 
     asyncio.run(_run())
 
