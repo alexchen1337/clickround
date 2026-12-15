@@ -94,7 +94,7 @@ Requires macOS on Apple Silicon, Xcode Command Line Tools, and `uv` (installed a
 ```bash
 git clone https://github.com/alexchen1337/clickround.git && cd clickround
 ./scripts/setup-macos.sh
-.venv/bin/clickround convert jcwang0602/Seg2Click-Qwen3.5-0.8B --out checkpoints/seg2click-0.8b-4bit --bits 4 && .venv/bin/clickround run --voice
+.venv/bin/clickround convert jcwang0602/Seg2Click-Qwen3.5-0.8B --out checkpoints/seg2click-0.8b-4bit --bits 4 && .venv/bin/clickround run --voice --model checkpoints/seg2click-0.8b-4bit
 ```
 
 `setup-macos.sh` builds `native/clickround-ccl/fast_ccl.c` (`libclickround_ccl.dylib`), compiles the Swift daemon (`native/clickround-mac`), installs Python dependencies (`uv pip install -e ".[mlx,voice,macos,dev]"`), prints TCC setup steps for **Screen Recording**, **Accessibility**, and **Microphone**, and validates the environment via `.venv/bin/clickround doctor`.
