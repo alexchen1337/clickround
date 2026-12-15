@@ -6,7 +6,10 @@ import argparse
 import datetime as dt
 import json
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 import numpy as np
@@ -192,6 +195,24 @@ def _copy_if_present(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+@contextmanager
+def _mlx_backbone_path(checkpoint: Path) -> Iterator[Path]:
+    """Hide the decoder from MLX-VLM's fallback glob for backbone weights."""
+    manifest_path = checkpoint / "phase1_mask_decoder.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        decoder = Path(manifest.get("weights", "phase1_mask_decoder.safetensors"))
+        if decoder.parent == Path(".") and (checkpoint / decoder).is_file():
+            with TemporaryDirectory(prefix="clickround-backbone-") as temp_dir:
+                backbone = Path(temp_dir)
+                for entry in checkpoint.iterdir():
+                    if entry.name != decoder.name:
+                        (backbone / entry.name).symlink_to(entry.absolute())
+                yield backbone
+            return
+    yield checkpoint
+
+
 def _load_safetensors_arrays(path: Path) -> dict[str, np.ndarray]:
     try:
         from safetensors.numpy import load_file
@@ -332,15 +353,16 @@ def convert_seg2click_to_mlx(
             return False
         return type(module).__name__ == "Linear"
 
-    mlx_vlm_convert(
-        hf_path=str(source_path),
-        mlx_path=str(out_path),
-        quantize=True,
-        q_group_size=int(group_size),
-        q_bits=int(bits),
-        dtype="float16" if keep_vision_fp16 else None,
-        quant_predicate=_quant_predicate,
-    )
+    with _mlx_backbone_path(source_path) as backbone_path:
+        mlx_vlm_convert(
+            hf_path=str(backbone_path),
+            mlx_path=str(out_path),
+            quantize=True,
+            q_group_size=int(group_size),
+            q_bits=int(bits),
+            dtype="float16" if keep_vision_fp16 else None,
+            quant_predicate=_quant_predicate,
+        )
 
     # Preserve exact source tokenizer/processor/chat_template files so special tokens never drift.
     for filename in _TOKENIZER_AND_PROCESSOR_FILES:

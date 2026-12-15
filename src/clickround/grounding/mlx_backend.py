@@ -13,6 +13,7 @@ from PIL import Image
 from scipy import ndimage
 
 from clickround.grounding.cache import LRUFramePrefixCache
+from clickround.grounding.converter import _mlx_backbone_path
 from clickround.grounding.postprocess import (
     SparseMaskResult,
     fast_pixel_shuffle_logits,
@@ -594,7 +595,8 @@ class MLXSeg2ClickBackend:
                     ) from exc
                 model_path = Path(snapshot_download(self._model_id))
 
-            model, processor = mlx_vlm.load(str(model_path))
+            with _mlx_backbone_path(model_path) as backbone_path:
+                model, processor = mlx_vlm.load(str(backbone_path))
             img_proc = getattr(processor, "image_processor", None)
             if img_proc is not None:
                 if hasattr(img_proc, "min_pixels"):
