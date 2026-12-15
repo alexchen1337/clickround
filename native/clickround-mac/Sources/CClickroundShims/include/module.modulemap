@@ -1,0 +1,4 @@
+module CClickroundShims {
+    header "clickround_shims.h"
+    export *
+}
